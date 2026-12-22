@@ -23,6 +23,10 @@ class OverlayControlReceiver : BroadcastReceiver() {
             return
         }
 
+        if (AmbientCaptureService.dispatchOverlayAction(action)) {
+            return
+        }
+
         val serviceIntent = Intent(context, AmbientCaptureService::class.java).apply {
             this.action = action
         }

@@ -1,5 +1,6 @@
 package com.wled.tv.service
 
+import android.media.AudioAttributes
 import com.wled.tv.engine.AmbientStreamingEngine
 import com.wled.tv.engine.TestClock
 import com.wled.tv.model.ColorCalibration
@@ -312,5 +313,19 @@ class AmbientCaptureServiceAdapterTest {
         blackFrame.rewind()
         engine.onFrameAvailable(blackFrame, 16, 16, 16 * 4, 4)
         assertFalse("DRM should clear when audio is no longer active", engine.isDrmActive)
+    }
+
+    @Test
+    fun dispatchOverlayAction_whenServiceInactive_returnsFalseSafely() {
+        AmbientCaptureService.setRunningForTesting(false)
+        assertFalse(AmbientCaptureService.dispatchOverlayAction(AmbientCaptureService.ACTION_TOGGLE_OVERLAY))
+    }
+
+    @Test
+    fun isMediaAudioUsage_matchesMediaAndGameButRejectsSystemSounds() {
+        assertTrue(AmbientCaptureService.isMediaAudioUsage(AudioAttributes.USAGE_MEDIA))
+        assertTrue(AmbientCaptureService.isMediaAudioUsage(AudioAttributes.USAGE_GAME))
+        assertFalse(AmbientCaptureService.isMediaAudioUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION))
+        assertFalse(AmbientCaptureService.isMediaAudioUsage(AudioAttributes.USAGE_UNKNOWN))
     }
 }

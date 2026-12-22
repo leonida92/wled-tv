@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
@@ -67,6 +68,9 @@ class AmbientCaptureService : Service() {
     internal var captureSession: ScreenCaptureSession? = null
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var isInForeground = false
 
     // System locks and connectivity state
     private var wakeLock: PowerManager.WakeLock? = null
@@ -141,6 +145,7 @@ class AmbientCaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         configRepo = ConfigRepository.getInstance(applicationContext)
         config = configRepo.currentConfig
         createNotificationChannel()
@@ -166,7 +171,9 @@ class AmbientCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundServiceWithNotification()
+        if (!isInForeground) {
+            startForegroundServiceWithNotification()
+        }
 
         when (intent?.action) {
             ACTION_STOP -> {
@@ -211,6 +218,7 @@ class AmbientCaptureService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isInForeground = true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to startForeground", e)
         }
@@ -243,6 +251,9 @@ class AmbientCaptureService : Service() {
         val newHeight = newConfig.capture.captureHeight
         if (captureSession?.isCapturing == true && (newWidth != oldWidth || newHeight != oldHeight)) {
             captureSession?.reinitResolution(newWidth, newHeight)
+        }
+        if (captureSession?.isCapturing == true && newConfig.capture.fps != oldConfig.capture.fps) {
+            captureSession?.updateTargetFps(newConfig.capture.fps)
         }
         updateNotification()
         Log.i(TAG, "Config updated: ${newConfig.enabledDevices.size} enabled devices, Resolution=${newWidth}x${newHeight}")
@@ -296,7 +307,8 @@ class AmbientCaptureService : Service() {
             },
             onTick = { activeEngine ->
                 samplingOverlayManager?.update(activeEngine)
-            }
+            },
+            initialFps = config.capture.fps
         )
         captureSession = session
         session.start(config.capture.captureWidth, config.capture.captureHeight)
@@ -361,7 +373,17 @@ class AmbientCaptureService : Service() {
         return true
     }
 
-    internal fun isAudioActive(): Boolean = audioManager?.isMusicActive == true
+    internal fun isAudioActive(): Boolean {
+        val manager = audioManager ?: return false
+        if (manager.isMusicActive) return true
+        return try {
+            manager.activePlaybackConfigurations.any { config ->
+                isMediaAudioUsage(config.audioAttributes.usage)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     internal fun wakeFixtures() {
         val client = engine?.controllerClient ?: fallbackControllerClient
@@ -535,6 +557,10 @@ class AmbientCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        isInForeground = false
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         unregisterSystemMonitors()
         audioManager = null
 
@@ -565,6 +591,12 @@ class AmbientCaptureService : Service() {
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
 
+        internal fun isMediaAudioUsage(usage: Int): Boolean =
+            usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
+
+        @Volatile
+        private var activeInstance: AmbientCaptureService? = null
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
@@ -573,6 +605,22 @@ class AmbientCaptureService : Service() {
 
         private val _isOverlayShowing = MutableStateFlow(false)
         val isOverlayShowing: StateFlow<Boolean> = _isOverlayShowing.asStateFlow()
+
+        /**
+         * Dispatches an overlay command directly to the live in-process service instance when
+         * running, avoiding redundant background startForegroundService calls rejected by OEMs.
+         */
+        internal fun dispatchOverlayAction(action: String): Boolean {
+            val instance = activeInstance ?: return false
+            if (!isRunning.value) return false
+            when (action) {
+                ACTION_TOGGLE_OVERLAY -> instance.toggleSamplingOverlay()
+                ACTION_SHOW_OVERLAY -> instance.showSamplingOverlay()
+                ACTION_HIDE_OVERLAY -> instance.hideSamplingOverlay()
+                else -> return false
+            }
+            return true
+        }
 
         @VisibleForTesting
         internal fun setRunningForTesting(running: Boolean) {

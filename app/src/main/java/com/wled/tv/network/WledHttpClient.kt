@@ -37,10 +37,7 @@ internal open class WledHttpClient(
     open suspend fun wakeAndSetBrightness(ip: String, brightness: Int = 255): Boolean = withContext(Dispatchers.IO) {
         if (ip.isBlank()) return@withContext false
         try {
-            val json = JSONObject().apply {
-                put("on", true)
-                put("bri", brightness.coerceIn(1, 255))
-            }
+            val json = buildWakePayload(brightness)
             val body = json.toString().toRequestBody(jsonMediaType)
             val request = Request.Builder()
                 .url("http://${ip.trim()}/json/state")
@@ -116,6 +113,13 @@ internal open class WledHttpClient(
 
     companion object {
         private const val TAG = "WledHttpClient"
+
+        internal fun buildWakePayload(brightness: Int): JSONObject = JSONObject().apply {
+            put("on", true)
+            put("bri", brightness.coerceIn(1, 255))
+            // Clear any active WLED Live Data Override (lor=1/2) so realtime UDP/DDP/DRGB takes over immediately.
+            put("lor", 0)
+        }
 
         val sharedClient: OkHttpClient by lazy {
             OkHttpClient.Builder()

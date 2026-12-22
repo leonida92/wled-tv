@@ -6,18 +6,20 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Surface
 import android.view.WindowManager
 import com.wled.tv.engine.AmbientStreamingEngine
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages the low-level Android screen capture pipeline:
- * [MediaProjection], [VirtualDisplay], [ImageReader], background capture thread,
- * and the frame capture / streaming cadence ticker loop.
+ * [MediaProjection], [VirtualDisplay], [ImageReader], dedicated frame-intake and streaming-ticker threads,
+ * and Surface frame-rate pacing.
  */
 class ScreenCaptureSession(
     private val context: Context,
@@ -28,12 +30,15 @@ class ScreenCaptureSession(
     private val onStopCallback: () -> Unit = {},
     var onTick: ((AmbientStreamingEngine) -> Unit)? = null,
     initialWidth: Int = 320,
-    initialHeight: Int = 180
+    initialHeight: Int = 180,
+    initialFps: Int = 60
 ) {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var backgroundThread: HandlerThread? = null
-    private var backgroundHandler: Handler? = null
+    private var frameIntakeThread: HandlerThread? = null
+    private var frameIntakeHandler: Handler? = null
+    private var tickerThread: HandlerThread? = null
+    private var tickerHandler: Handler? = null
 
     private val _isCapturing = AtomicBoolean(false)
     val isCapturing: Boolean
@@ -45,19 +50,22 @@ class ScreenCaptureSession(
     var captureHeight: Int = initialHeight
         private set
 
+    @Volatile
+    private var targetFps: Int = initialFps
+
     private val streamingTickerRunnable = object : Runnable {
         override fun run() {
             if (!_isCapturing.get()) return
 
             if (!isScreenActive()) {
                 onScreenStandbyDetected()
-                backgroundHandler?.postDelayed(this, 1000L)
+                tickerHandler?.postDelayed(this, 1000L)
                 return
             }
 
             val currentEngine = engineProvider()
             if (currentEngine == null) {
-                backgroundHandler?.postDelayed(this, 16L)
+                tickerHandler?.postDelayed(this, 16L)
                 return
             }
 
@@ -68,7 +76,7 @@ class ScreenCaptureSession(
                 Log.e(TAG, "Error in onTick callback", e)
             }
 
-            backgroundHandler?.postDelayed(this, delayMs)
+            tickerHandler?.postDelayed(this, delayMs)
         }
     }
 
@@ -80,8 +88,8 @@ class ScreenCaptureSession(
     }
 
     /**
-     * Initializes the background capture thread, image reader, virtual display,
-     * and begins the streaming cadence loop.
+     * Initializes the dedicated frame-intake thread, streaming-ticker thread, image reader,
+     * virtual display, and begins the streaming cadence loop.
      */
     fun start(width: Int = captureWidth, height: Int = captureHeight) {
         if (_isCapturing.get()) return
@@ -92,13 +100,21 @@ class ScreenCaptureSession(
         try {
             mediaProjection.registerCallback(projectionCallback, null)
 
-            val thread = HandlerThread(
-                "WledCaptureThread",
-                android.os.Process.THREAD_PRIORITY_BACKGROUND
+            val intakeThread = HandlerThread(
+                "WledFrameIntakeThread",
+                android.os.Process.THREAD_PRIORITY_DEFAULT
             ).apply { start() }
-            backgroundThread = thread
-            val handler = Handler(thread.looper)
-            backgroundHandler = handler
+            frameIntakeThread = intakeThread
+            val intakeHandler = Handler(intakeThread.looper)
+            frameIntakeHandler = intakeHandler
+
+            val tickThread = HandlerThread(
+                "WledStreamingTicker",
+                android.os.Process.THREAD_PRIORITY_DEFAULT
+            ).apply { start() }
+            tickerThread = tickThread
+            val tickHandler = Handler(tickThread.looper)
+            tickerHandler = tickHandler
 
             val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val metrics = DisplayMetrics()
@@ -109,10 +125,11 @@ class ScreenCaptureSession(
                 captureWidth,
                 captureHeight,
                 PixelFormat.RGBA_8888,
-                3
+                4
             )
             imageReader = reader
-            setupImageAvailableListener(reader, handler)
+            applySurfaceFrameRate(reader.surface, targetFps)
+            setupImageAvailableListener(reader, intakeHandler)
 
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "WledAmbientDisplay",
@@ -122,14 +139,14 @@ class ScreenCaptureSession(
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 reader.surface,
                 null,
-                handler
+                intakeHandler
             )
 
             _isCapturing.set(true)
-            handler.removeCallbacks(streamingTickerRunnable)
-            handler.post(streamingTickerRunnable)
+            tickHandler.removeCallbacks(streamingTickerRunnable)
+            tickHandler.post(streamingTickerRunnable)
 
-            Log.i(TAG, "Screen capture session started (${captureWidth}x${captureHeight})")
+            Log.i(TAG, "Screen capture session started (${captureWidth}x${captureHeight} @ ${targetFps}fps)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start screen capture session", e)
             release()
@@ -175,7 +192,7 @@ class ScreenCaptureSession(
      * and resizing the active [VirtualDisplay].
      */
     fun reinitResolution(width: Int, height: Int) {
-        val handler = backgroundHandler ?: return
+        val handler = frameIntakeHandler ?: return
         handler.post {
             if (!_isCapturing.get()) return@post
             try {
@@ -192,8 +209,9 @@ class ScreenCaptureSession(
                     width,
                     height,
                     PixelFormat.RGBA_8888,
-                    3
+                    4
                 )
+                applySurfaceFrameRate(newReader.surface, targetFps)
                 setupImageAvailableListener(newReader, handler)
                 imageReader = newReader
 
@@ -209,10 +227,35 @@ class ScreenCaptureSession(
     }
 
     /**
+     * Updates the VirtualDisplay target frame rate hint on API 30+.
+     */
+    fun updateTargetFps(fps: Int) {
+        targetFps = fps
+        val handler = frameIntakeHandler ?: return
+        handler.post {
+            if (!_isCapturing.get()) return@post
+            imageReader?.surface?.let { applySurfaceFrameRate(it, fps) }
+        }
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface, fps: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surface.setFrameRate(
+                    fps.coerceIn(15, 60).toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to set Surface frame rate: ${e.message}")
+            }
+        }
+    }
+
+    /**
      * Pauses the streaming ticker loop (e.g. when display is sleeping).
      */
     fun pauseStreaming() {
-        backgroundHandler?.removeCallbacks(streamingTickerRunnable)
+        tickerHandler?.removeCallbacks(streamingTickerRunnable)
     }
 
     /**
@@ -220,8 +263,8 @@ class ScreenCaptureSession(
      */
     fun resumeStreaming() {
         if (_isCapturing.get()) {
-            backgroundHandler?.removeCallbacks(streamingTickerRunnable)
-            backgroundHandler?.post(streamingTickerRunnable)
+            tickerHandler?.removeCallbacks(streamingTickerRunnable)
+            tickerHandler?.post(streamingTickerRunnable)
         }
     }
 
@@ -232,8 +275,12 @@ class ScreenCaptureSession(
         if (!_isCapturing.getAndSet(false)) return
 
         try {
-            backgroundHandler?.removeCallbacks(streamingTickerRunnable)
-            backgroundHandler?.removeCallbacksAndMessages(null)
+            tickerHandler?.removeCallbacks(streamingTickerRunnable)
+            tickerHandler?.removeCallbacksAndMessages(null)
+        } catch (_: Exception) {}
+
+        try {
+            frameIntakeHandler?.removeCallbacksAndMessages(null)
         } catch (_: Exception) {}
 
         try {
@@ -252,18 +299,26 @@ class ScreenCaptureSession(
     }
 
     /**
-     * Shuts down the capture session, stopping the background thread
+     * Shuts down the capture session, stopping background threads
      * and releasing the [MediaProjection].
      */
     fun release() {
         stop()
 
         try {
-            backgroundThread?.quitSafely()
-            backgroundThread = null
-            backgroundHandler = null
+            tickerThread?.quitSafely()
+            tickerThread = null
+            tickerHandler = null
         } catch (e: Exception) {
-            Log.e(TAG, "Error stopping background thread", e)
+            Log.e(TAG, "Error stopping streaming ticker thread", e)
+        }
+
+        try {
+            frameIntakeThread?.quitSafely()
+            frameIntakeThread = null
+            frameIntakeHandler = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping frame intake thread", e)
         }
 
         try {

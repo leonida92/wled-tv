@@ -6,6 +6,7 @@ import com.wled.tv.model.DeviceType
 import com.wled.tv.model.Direction
 import com.wled.tv.model.PerimeterConfig
 import com.wled.tv.model.WledDevice
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
 enum class ActiveBorder {
@@ -27,15 +28,15 @@ enum class ActiveBorder {
 class FixtureGeometryEngine {
 
     // Dynamic Letterbox Auto-Detection state
-    private var detectedTopCrop: Float = 0.0f
-    private var detectedBottomCrop: Float = 0.0f
+    @Volatile private var detectedTopCrop: Float = 0.0f
+    @Volatile private var detectedBottomCrop: Float = 0.0f
     private var candidateTopCrop: Float = 0.0f
     private var candidateBottomCrop: Float = 0.0f
     private var stableFrameCount: Int = 0
 
     // Dynamic Pillarbox (4:3) Auto-Detection state
-    private var detectedLeftCrop: Float = 0.0f
-    private var detectedRightCrop: Float = 0.0f
+    @Volatile private var detectedLeftCrop: Float = 0.0f
+    @Volatile private var detectedRightCrop: Float = 0.0f
     private var candidateLeftCrop: Float = 0.0f
     private var candidateRightCrop: Float = 0.0f
     private var stablePillarFrameCount: Int = 0
@@ -46,7 +47,7 @@ class FixtureGeometryEngine {
     val currentRightCrop: Float get() = detectedRightCrop
 
     // Zero-allocation cache: populated lazily, returned directly during steady-state 60Hz loops
-    private val deviceZonesCache = HashMap<String, List<NormalizedRect>>()
+    private val deviceZonesCache = ConcurrentHashMap<String, List<NormalizedRect>>()
 
     /**
      * Resets letterbox detection state and clears all zone caches.

@@ -26,6 +26,9 @@ class TvPerimeterPreviewView @JvmOverloads constructor(
 
     private val deviceColors = HashMap<String, ByteArray>()
     private val deviceCounts = HashMap<String, Int>()
+    private var standardRimCoords = FloatArray(0)
+    private var standardHotspotCoords = FloatArray(0)
+    private var hasNonStandardRadius = false
 
     private val tvBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#0E0E14")
@@ -81,6 +84,19 @@ class TvPerimeterPreviewView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
 
+    private val diodeRimBatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1C1C24")
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val diodeHotspotBatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        alpha = 110
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
     private val cornerIndicatorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#00E5FF")
         style = Paint.Style.STROKE
@@ -127,7 +143,48 @@ class TvPerimeterPreviewView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w > 0f && h > 0f) {
             val displayDevices = if (devices.isEmpty()) defaultDeviceList else devices
-            layout = geometryEngine.calculatePreviewLayout(w, h, displayDevices)
+            val computed = geometryEngine.calculatePreviewLayout(w, h, displayDevices)
+            layout = computed
+
+            var stdRimCount = 0
+            var stdHotspotCount = 0
+            var nonStandard = false
+            for (i in computed.diodes.indices) {
+                val d = computed.diodes[i]
+                if (d.radius == computed.baseRadius) {
+                    stdRimCount++
+                    if (displayDevices.getOrNull(d.deviceIndex)?.enabled == true) {
+                        stdHotspotCount++
+                    }
+                } else {
+                    nonStandard = true
+                }
+            }
+
+            val rimLen = stdRimCount * 2
+            val rimCoords = if (standardRimCoords.size == rimLen) standardRimCoords else FloatArray(rimLen)
+            val hotspotLen = stdHotspotCount * 2
+            val hotspotCoords = if (standardHotspotCoords.size == hotspotLen) standardHotspotCoords else FloatArray(hotspotLen)
+
+            var rimIdx = 0
+            var hotspotIdx = 0
+            for (i in computed.diodes.indices) {
+                val d = computed.diodes[i]
+                if (d.radius == computed.baseRadius) {
+                    rimCoords[rimIdx++] = d.x
+                    rimCoords[rimIdx++] = d.y
+                    if (displayDevices.getOrNull(d.deviceIndex)?.enabled == true) {
+                        hotspotCoords[hotspotIdx++] = d.x
+                        hotspotCoords[hotspotIdx++] = d.y
+                    }
+                }
+            }
+
+            standardRimCoords = rimCoords
+            standardHotspotCoords = hotspotCoords
+            hasNonStandardRadius = nonStandard
+            diodeRimBatchPaint.strokeWidth = computed.baseRadius * 2f
+            diodeHotspotBatchPaint.strokeWidth = computed.baseRadius * 0.7f
         }
     }
 
@@ -212,11 +269,49 @@ class TvPerimeterPreviewView @JvmOverloads constructor(
             canvas.drawRoundRect(reusableCustomBoxRect, 6f, 6f, zoneBoxPaint)
         }
 
-        // 4. Pre-computed diode vectors
+        // 4. Pre-computed diode vectors in 4 batched passes (zero allocation)
         for (i in l.diodes.indices) {
             val d = l.diodes[i]
             val dev = displayDevices.getOrNull(d.deviceIndex) ?: continue
-            drawDiode(canvas, dev, d.x, d.y, d.ledIndex, d.totalLeds, d.radius, d.deviceIndex)
+            if (dev.enabled) {
+                diodeGlowPaint.color = getDeviceLedColor(dev, d.ledIndex, d.totalLeds, d.deviceIndex)
+                diodeGlowPaint.alpha = 50
+                canvas.drawCircle(d.x, d.y, d.radius * 1.55f, diodeGlowPaint)
+            }
+        }
+
+        if (standardRimCoords.isNotEmpty()) {
+            canvas.drawPoints(standardRimCoords, diodeRimBatchPaint)
+        }
+        if (hasNonStandardRadius) {
+            for (i in l.diodes.indices) {
+                val d = l.diodes[i]
+                if (d.radius != l.baseRadius) {
+                    canvas.drawCircle(d.x, d.y, d.radius, diodeRimPaint)
+                }
+            }
+        }
+
+        for (i in l.diodes.indices) {
+            val d = l.diodes[i]
+            val dev = displayDevices.getOrNull(d.deviceIndex) ?: continue
+            diodeCorePaint.color = getDeviceLedColor(dev, d.ledIndex, d.totalLeds, d.deviceIndex)
+            canvas.drawCircle(d.x, d.y, d.radius * 0.8f, diodeCorePaint)
+        }
+
+        if (standardHotspotCoords.isNotEmpty()) {
+            canvas.drawPoints(standardHotspotCoords, diodeHotspotBatchPaint)
+        }
+        if (hasNonStandardRadius) {
+            for (i in l.diodes.indices) {
+                val d = l.diodes[i]
+                if (d.radius != l.baseRadius) {
+                    val dev = displayDevices.getOrNull(d.deviceIndex) ?: continue
+                    if (dev.enabled) {
+                        canvas.drawCircle(d.x, d.y, d.radius * 0.35f, diodeHotspotPaint)
+                    }
+                }
+            }
         }
 
         // 5. Subtle start corner ring
@@ -241,33 +336,5 @@ class TvPerimeterPreviewView @JvmOverloads constructor(
         val hue = if (total > 1) (index.toFloat() / total) * 360f else (deviceIndex * 70f) % 360f
         reusableHsv[0] = hue
         return Color.HSVToColor(reusableHsv)
-    }
-
-    private fun drawDiode(
-        canvas: Canvas,
-        device: WledDevice,
-        x: Float,
-        y: Float,
-        index: Int,
-        total: Int,
-        radius: Float,
-        deviceIndex: Int
-    ) {
-        val diodeColor = getDeviceLedColor(device, index, total, deviceIndex)
-
-        if (device.enabled) {
-            diodeGlowPaint.color = diodeColor
-            diodeGlowPaint.alpha = 50
-            canvas.drawCircle(x, y, radius * 1.55f, diodeGlowPaint)
-        }
-
-        canvas.drawCircle(x, y, radius, diodeRimPaint)
-
-        diodeCorePaint.color = diodeColor
-        canvas.drawCircle(x, y, radius * 0.8f, diodeCorePaint)
-
-        if (device.enabled) {
-            canvas.drawCircle(x, y, radius * 0.35f, diodeHotspotPaint)
-        }
     }
 }

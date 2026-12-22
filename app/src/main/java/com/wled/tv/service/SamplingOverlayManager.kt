@@ -76,7 +76,11 @@ class SamplingOverlayManager(
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
-            )
+            ).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    alpha = 0.80f
+                }
+            }
 
             try {
                 val view = SamplingOverlayView(context)

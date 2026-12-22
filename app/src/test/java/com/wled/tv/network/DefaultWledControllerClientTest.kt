@@ -636,4 +636,20 @@ class DefaultWledControllerClientTest {
         assertFalse("initialize must be collapsed into getInstance(context)", companionMethods.contains("initialize"))
         assertFalse("initDiscovery must be collapsed into getInstance(context)", companionMethods.contains("initDiscovery"))
     }
+
+    @Test
+    fun buildWakePayload_setsPowerOnClampedBrightnessAndClearsLiveDataOverride() {
+        val normal = WledHttpClient.buildWakePayload(180)
+        assertEquals(true, normal.getBoolean("on"))
+        assertEquals(180, normal.getInt("bri"))
+        assertEquals(0, normal.getInt("lor"))
+
+        val low = WledHttpClient.buildWakePayload(0)
+        assertEquals(1, low.getInt("bri"))
+        assertEquals(0, low.getInt("lor"))
+
+        val high = WledHttpClient.buildWakePayload(999)
+        assertEquals(255, high.getInt("bri"))
+        assertEquals(0, high.getInt("lor"))
+    }
 }

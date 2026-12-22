@@ -198,6 +198,7 @@
                     app:tint="@color/accent_cyan" />
 
                 <TextView
+                    android:id="@+id/tvTestStripText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"

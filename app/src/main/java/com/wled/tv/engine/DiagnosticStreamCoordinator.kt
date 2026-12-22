@@ -5,6 +5,7 @@ import com.wled.tv.model.WledDevice
 import com.wled.tv.network.DefaultWledControllerClient
 import com.wled.tv.network.WledControllerClient
 import com.wled.tv.processing.ScreenColorProcessor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,7 @@ class DiagnosticStreamCoordinator(
     private var overrideSession: AmbientStreamingEngine.DiagnosticOverrideSession? = null
 
     private var rainbowStep: Int = 0
+    private val wokenIpsInSession = HashSet<String>()
     private val rgbBuffers = HashMap<String, ByteArray>()
     private val wireBuffers = HashMap<String, ByteArray>()
 
@@ -84,6 +86,19 @@ class DiagnosticStreamCoordinator(
         }
 
         val job = scope.launch(ioDispatcher) {
+            val wakeTargets = collectAndMarkUnwokenTargets(pattern)
+            if (wakeTargets.isNotEmpty()) {
+                launch {
+                    for (i in wakeTargets.indices) {
+                        try {
+                            controllerClient.wakeAndSetBrightness(wakeTargets[i])
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
             try {
                 while (isActive) {
                     val runningPattern = activePattern ?: break
@@ -96,6 +111,7 @@ class DiagnosticStreamCoordinator(
                     if (sessionGeneration == myGen) {
                         activePattern = null
                         diagnosticJob = null
+                        wokenIpsInSession.clear()
                         syncEngineOverrideLocked(active = false)
                     }
                 }
@@ -140,6 +156,7 @@ class DiagnosticStreamCoordinator(
             diagnosticJob?.cancel()
             diagnosticJob = null
             activePattern = null
+            wokenIpsInSession.clear()
             syncEngineOverrideLocked(active = false)
         }
     }
@@ -228,7 +245,7 @@ class DiagnosticStreamCoordinator(
             val wireBuf = ensureWireBuffer(dev)
 
             for (i in 0 until leds) {
-                val hue = ((step * 4 + (i * 360 / leds)) % 360).toFloat()
+                val hue = ((step * RAINBOW_DEGREES_PER_TICK + (i * 360 / leds)) % 360).toFloat()
                 writeHueRgb(hue, rgbBuf, i * 3)
             }
 
@@ -245,9 +262,38 @@ class DiagnosticStreamCoordinator(
         mirrorEngine: AmbientStreamingEngine?
     ) {
         ScreenColorProcessor.encodeWireFrame(dev, rgbBuf, wireBuf)
-        controllerClient.sendFrame(device = dev, wirePayload = wireBuf, ledCount = leds)
         mirrorEngine?.mirrorDiagnosticFrame(dev.id, rgbBuf, leds)
         liveFrameListener?.onDeviceFrameProcessed(dev.id, rgbBuf, leds)
+        controllerClient.sendFrame(device = dev, wirePayload = wireBuf, ledCount = leds)
+    }
+
+    private fun collectAndMarkUnwokenTargets(pattern: DiagnosticPattern): List<WledDevice> {
+        val cfg = currentConfig
+        val pending = ArrayList<WledDevice>()
+        synchronized(stateLock) {
+            when (pattern) {
+                is DiagnosticPattern.Rainbow -> {
+                    val devices = cfg.devices
+                    for (i in devices.indices) {
+                        val dev = devices[i]
+                        if (!dev.enabled) continue
+                        val ipKey = dev.ip.trim()
+                        if (ipKey.isBlank()) continue
+                        if (wokenIpsInSession.add(ipKey)) {
+                            pending.add(dev)
+                        }
+                    }
+                }
+                is DiagnosticPattern.SolidColor -> {
+                    val dev = resolveTargetDevice(cfg, pattern.deviceId)
+                    val ipKey = dev.ip.trim()
+                    if (ipKey.isNotBlank() && wokenIpsInSession.add(ipKey)) {
+                        pending.add(dev)
+                    }
+                }
+            }
+        }
+        return pending
     }
 
     private fun resolveTargetDevice(cfg: WledConfig, deviceId: String?): WledDevice {
@@ -307,6 +353,8 @@ class DiagnosticStreamCoordinator(
     }
 
     companion object {
+        const val RAINBOW_DEGREES_PER_TICK = 1
+
         /**
          * Pure-Kotlin full-saturation, full-value HSV (S=1, V=1) to canonical 8-bit RGB conversion.
          */

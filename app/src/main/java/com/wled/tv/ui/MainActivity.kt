@@ -41,6 +41,7 @@ import com.wled.tv.ui.views.PerformanceHistoryChartView
 import com.wled.tv.ui.views.TvPerimeterPreviewView
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 
 class MainActivity : AppCompatActivity(),
@@ -58,6 +59,29 @@ class MainActivity : AppCompatActivity(),
     private val previewBufferLock = Any()
     private val previewStagingBuffers = HashMap<String, ByteArray>()
     private val previewStagingCounts = HashMap<String, Int>()
+    private val previewFramePending = AtomicBoolean(false)
+    private val pendingPreviewDeviceIds = ArrayList<String>(4)
+    private val flushPreviewRunnable = Runnable {
+        previewFramePending.set(false)
+        val activeNow = diagnosticCoordinator.isRunning || activeEngine != null || AmbientCaptureService.isRunning.value
+        if (activeNow && tvPreviewView.isLiveActive) {
+            synchronized(previewBufferLock) {
+                for (i in pendingPreviewDeviceIds.indices) {
+                    val devId = pendingPreviewDeviceIds[i]
+                    val buf = previewStagingBuffers[devId]
+                    val stagedCount = previewStagingCounts[devId] ?: 0
+                    if (buf != null && stagedCount > 0) {
+                        tvPreviewView.updateDeviceLiveColors(devId, buf, stagedCount)
+                    }
+                }
+                pendingPreviewDeviceIds.clear()
+            }
+        } else {
+            synchronized(previewBufferLock) {
+                pendingPreviewDeviceIds.clear()
+            }
+        }
+    }
 
 
     private lateinit var btnPower: FrameLayout
@@ -76,6 +100,7 @@ class MainActivity : AppCompatActivity(),
     private lateinit var btnToggleOverlay: LinearLayout
     private lateinit var tvToggleOverlayText: TextView
     private lateinit var btnTestStrip: LinearLayout
+    private lateinit var tvTestStripText: TextView
     private lateinit var btnSystemSettings: LinearLayout
     private lateinit var tvPreviewView: TvPerimeterPreviewView
     private lateinit var layoutDeviceDock: LinearLayout
@@ -245,6 +270,7 @@ class MainActivity : AppCompatActivity(),
         btnToggleOverlay = findViewById(R.id.btnToggleOverlay)
         tvToggleOverlayText = findViewById(R.id.tvToggleOverlayText)
         btnTestStrip = findViewById(R.id.btnTestStrip)
+        tvTestStripText = findViewById(R.id.tvTestStripText)
         btnSystemSettings = findViewById(R.id.btnSystemSettings)
         tvPreviewView = findViewById(R.id.tvPreviewView)
         layoutDeviceDock = findViewById(R.id.layoutDeviceDock)
@@ -435,6 +461,7 @@ class MainActivity : AppCompatActivity(),
         diagnosticCoordinator.liveFrameListener = this
         diagnosticCoordinator.updateConfig(config)
         diagnosticCoordinator.startRainbow(lifecycleScope)
+        updateTestButtonState()
     }
 
     private fun stopTestPattern() {
@@ -448,6 +475,18 @@ class MainActivity : AppCompatActivity(),
 
         lifecycleScope.launch {
             diagnosticCoordinator.stopAndBlackout(sendPowerOff = false)
+        }
+        updateTestButtonState()
+    }
+
+    private fun updateTestButtonState() {
+        val testing = diagnosticCoordinator.isRunning
+        if (testing) {
+            tvTestStripText.text = "Stop Test"
+            btnTestStrip.isSelected = true
+        } else {
+            tvTestStripText.text = "Test LEDs"
+            btnTestStrip.isSelected = false
         }
     }
 
@@ -538,6 +577,7 @@ class MainActivity : AppCompatActivity(),
             }
         }
         updateOverlayButtonState()
+        updateTestButtonState()
     }
 
     override fun onDeviceFrameProcessed(deviceId: String, rgb: ByteArray, count: Int) {
@@ -552,18 +592,12 @@ class MainActivity : AppCompatActivity(),
                 }
                 System.arraycopy(rgb, 0, buf, 0, byteLen)
                 previewStagingCounts[deviceId] = count
-            }
-            runOnUiThread {
-                val activeNow = diagnosticCoordinator.isRunning || activeEngine != null || AmbientCaptureService.isRunning.value
-                if (activeNow && tvPreviewView.isLiveActive) {
-                    synchronized(previewBufferLock) {
-                        val buf = previewStagingBuffers[deviceId]
-                        val stagedCount = previewStagingCounts[deviceId] ?: 0
-                        if (buf != null && stagedCount > 0) {
-                            tvPreviewView.updateDeviceLiveColors(deviceId, buf, stagedCount)
-                        }
-                    }
+                if (!pendingPreviewDeviceIds.contains(deviceId)) {
+                    pendingPreviewDeviceIds.add(deviceId)
                 }
+            }
+            if (previewFramePending.compareAndSet(false, true)) {
+                runOnUiThread(flushPreviewRunnable)
             }
         }
     }

@@ -137,6 +137,7 @@ class AmbientStreamingEngine(
     var latestStats: ThroughputStats? = null
         private set
 
+    private val rawBufferLock = Any()
     internal val rawTargetBuffers = HashMap<String, ByteArray>()
     internal val deviceBuffers = HashMap<String, ByteArray>()
     internal val wireBuffers = HashMap<String, ByteArray>()
@@ -195,11 +196,12 @@ class AmbientStreamingEngine(
     private var lastSendTime = 0L
     private var lastLivePreviewTime = 0L
     private var blackWithAudioStartTime = 0L
+    private val audioCheckLock = Any()
     private var lastAudioCheckTime = 0L
     private var cachedIsAudioPlaying = false
     private var lastDrmKeepaliveTime = 0L
 
-    private var statsFramesInCurrentSecond = 0
+    private val statsFramesInCurrentSecond = AtomicInteger(0)
     private var statsPacketsInCurrentSecond = 0
     private var statsTotalPackets = 0L
     private val statsPerDevicePacketsInSecond = HashMap<String, Int>()
@@ -225,17 +227,26 @@ class AmbientStreamingEngine(
         this.config = newConfig
         geometryEngine.invalidateAll()
         val enabledIds = newConfig.enabledDevices.map { it.id }.toSet()
-        rawTargetBuffers.keys.retainAll(enabledIds)
+
+        synchronized(rawBufferLock) {
+            rawTargetBuffers.keys.retainAll(enabledIds)
+            for (dev in newConfig.enabledDevices) {
+                val reqSize = dev.totalLeds * 3
+                if (reqSize > 0) {
+                    val curRaw = rawTargetBuffers[dev.id]
+                    if (curRaw == null || curRaw.size != reqSize) {
+                        rawTargetBuffers[dev.id] = ByteArray(reqSize)
+                    }
+                }
+            }
+        }
+
         deviceBuffers.keys.retainAll(enabledIds)
         wireBuffers.keys.retainAll(enabledIds)
 
         for (dev in newConfig.enabledDevices) {
             val reqSize = dev.totalLeds * 3
             if (reqSize > 0) {
-                val curRaw = rawTargetBuffers[dev.id]
-                if (curRaw == null || curRaw.size != reqSize) {
-                    rawTargetBuffers[dev.id] = ByteArray(reqSize)
-                }
                 val curSmooth = deviceBuffers[dev.id]
                 if (curSmooth == null || curSmooth.size != reqSize) {
                     deviceBuffers[dev.id] = ByteArray(reqSize)
@@ -276,19 +287,12 @@ class AmbientStreamingEngine(
             return false
         }
         lastFrameTime = nowMs
-        statsFramesInCurrentSecond++
+        statsFramesInCurrentSecond.incrementAndGet()
 
         val isFrameBlack = colorProcessor.isFrameCompletelyBlack(buffer, width, height, rowStride, pixelStride)
 
         if (isFrameBlack) {
-            val isAudioPlaying = if (lastAudioCheckTime == 0L || nowMs - lastAudioCheckTime >= 500L) {
-                lastAudioCheckTime = nowMs
-                val active = isAudioActive()
-                cachedIsAudioPlaying = active
-                active
-            } else {
-                cachedIsAudioPlaying
-            }
+            val isAudioPlaying = isAudioPlayingThrottled(nowMs)
 
             if (isAudioPlaying) {
                 if (blackWithAudioStartTime == 0L) {
@@ -308,22 +312,23 @@ class AmbientStreamingEngine(
             }
         }
 
+        val devices = config.enabledDevices
         if (isDrmActive) {
-            val devices = config.enabledDevices
-            for (device in devices) {
-                val leds = device.totalLeds
-                if (leds <= 0) continue
-                val requiredSize = leds * 3
-                var rawBuf = rawTargetBuffers[device.id]
-                if (rawBuf == null || rawBuf.size != requiredSize) {
-                    rawBuf = ByteArray(requiredSize)
-                    rawTargetBuffers[device.id] = rawBuf
-                } else {
-                    rawBuf.fill(0)
+            synchronized(rawBufferLock) {
+                for (device in devices) {
+                    val leds = device.totalLeds
+                    if (leds <= 0) continue
+                    val requiredSize = leds * 3
+                    val existingRaw = rawTargetBuffers[device.id]
+                    if (existingRaw == null || existingRaw.size != requiredSize) {
+                        rawTargetBuffers[device.id] = ByteArray(requiredSize)
+                    } else {
+                        existingRaw.fill(0)
+                    }
                 }
             }
         } else {
-            val anyAutoLetterbox = config.enabledDevices.any { it.perimeter.autoLetterbox }
+            val anyAutoLetterbox = devices.any { it.perimeter.autoLetterbox }
             if (anyAutoLetterbox) {
                 colorProcessor.scanBorderProbes(buffer, width, height, rowStride, pixelStride)
                 geometryEngine.updateDetectedBorders(
@@ -334,29 +339,31 @@ class AmbientStreamingEngine(
                 )
             }
 
-            val devices = config.enabledDevices
-            for (device in devices) {
-                val leds = device.totalLeds
-                if (leds <= 0) continue
+            synchronized(rawBufferLock) {
+                for (device in devices) {
+                    val leds = device.totalLeds
+                    if (leds <= 0) continue
 
-                val requiredSize = leds * 3
-                var rawBuf = rawTargetBuffers[device.id]
-                if (rawBuf == null || rawBuf.size != requiredSize) {
-                    rawBuf = ByteArray(requiredSize)
-                    rawTargetBuffers[device.id] = rawBuf
+                    val requiredSize = leds * 3
+                    val existingRaw = rawTargetBuffers[device.id]
+                    val rawBuf = if (existingRaw == null || existingRaw.size != requiredSize) {
+                        ByteArray(requiredSize).also { rawTargetBuffers[device.id] = it }
+                    } else {
+                        existingRaw
+                    }
+
+                    val zones = geometryEngine.getActiveZones(device)
+                    colorProcessor.extractRawColors(
+                        buffer = buffer,
+                        width = width,
+                        height = height,
+                        rowStride = rowStride,
+                        pixelStride = pixelStride,
+                        zones = zones,
+                        calibration = device.calibration,
+                        outputRawRgb = rawBuf
+                    )
                 }
-
-                val zones = geometryEngine.getActiveZones(device)
-                colorProcessor.extractRawColors(
-                    buffer = buffer,
-                    width = width,
-                    height = height,
-                    rowStride = rowStride,
-                    pixelStride = pixelStride,
-                    zones = zones,
-                    calibration = device.calibration,
-                    outputRawRgb = rawBuf
-                )
             }
         }
         return true
@@ -391,23 +398,29 @@ class AmbientStreamingEngine(
                     if (leds <= 0) continue
 
                     val requiredSize = leds * 3
-                    val rawBuf = rawTargetBuffers[device.id] ?: continue
-                    if (rawBuf.size < requiredSize) continue
-
                     var smoothBuf = deviceBuffers[device.id]
                     if (smoothBuf == null || smoothBuf.size != requiredSize) {
                         smoothBuf = ByteArray(requiredSize)
                         deviceBuffers[device.id] = smoothBuf
                     }
 
-                    // Step temporal smoothing filter towards target colors
-                    colorProcessor.applySmoothing(
-                        deviceId = device.id,
-                        rawRgb = rawBuf,
-                        ledCount = leds,
-                        smoothingFactor = device.calibration.smoothingFactor,
-                        outputRgb = smoothBuf
-                    )
+                    val smoothed = synchronized(rawBufferLock) {
+                        val rawBuf = rawTargetBuffers[device.id]
+                        if (rawBuf == null || rawBuf.size < requiredSize) {
+                            false
+                        } else {
+                            // Step temporal smoothing filter towards target colors
+                            colorProcessor.applySmoothing(
+                                deviceId = device.id,
+                                rawRgb = rawBuf,
+                                ledCount = leds,
+                                smoothingFactor = device.calibration.smoothingFactor,
+                                outputRgb = smoothBuf
+                            )
+                            true
+                        }
+                    }
+                    if (!smoothed) continue
 
                     val wireReqSize = leds * device.wireBytesPerLed
                     var wireBuf = wireBuffers[device.id]
@@ -464,7 +477,8 @@ class AmbientStreamingEngine(
         }
         val elapsed = now - lastStatsCalculationTime
         if (elapsed >= 1000L) {
-            val actualFps = ((statsFramesInCurrentSecond * 1000L) / elapsed).toInt()
+            val frames = statsFramesInCurrentSecond.getAndSet(0)
+            val actualFps = ((frames * 1000L) / elapsed).toInt()
             val actualPps = ((statsPacketsInCurrentSecond * 1000L) / elapsed).toInt()
             val targetFps = config.capture.fps.coerceIn(15, 60)
 
@@ -492,7 +506,6 @@ class AmbientStreamingEngine(
             recordHistoryPoint(ThroughputHistoryPoint(timestamp = now, fps = actualFps, pps = actualPps))
             throughputListener?.onThroughputStatsUpdated(stats)
 
-            statsFramesInCurrentSecond = 0
             statsPacketsInCurrentSecond = 0
             statsPerDevicePacketsInSecond.clear()
             lastStatsCalculationTime = now
@@ -534,7 +547,7 @@ class AmbientStreamingEngine(
      * Resets throughput counters and telemetry calculations.
      */
     fun resetStats() {
-        statsFramesInCurrentSecond = 0
+        statsFramesInCurrentSecond.set(0)
         statsPacketsInCurrentSecond = 0
         statsTotalPackets = 0L
         statsPerDevicePacketsInSecond.clear()
@@ -549,15 +562,30 @@ class AmbientStreamingEngine(
      */
     suspend fun blackout(sendPowerOff: Boolean = true) {
         val devices = config.enabledDevices
+        synchronized(rawBufferLock) {
+            for (device in devices) {
+                rawTargetBuffers[device.id]?.fill(0)
+            }
+        }
         for (device in devices) {
             deviceBuffers[device.id]?.fill(0)
-            rawTargetBuffers[device.id]?.fill(0)
             wireBuffers[device.id]?.fill(0)
         }
         colorProcessor.reset()
         geometryEngine.reset()
 
         controllerClient.blackoutFleet(devices, sendPowerOff)
+    }
+
+    private fun isAudioPlayingThrottled(nowMs: Long): Boolean = synchronized(audioCheckLock) {
+        if (lastAudioCheckTime == 0L || nowMs - lastAudioCheckTime >= 500L) {
+            lastAudioCheckTime = nowMs
+            val active = isAudioActive()
+            cachedIsAudioPlaying = active
+            active
+        } else {
+            cachedIsAudioPlaying
+        }
     }
 
     /**

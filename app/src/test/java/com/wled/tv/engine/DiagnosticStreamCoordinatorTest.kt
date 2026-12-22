@@ -255,10 +255,21 @@ class DiagnosticStreamCoordinatorTest {
         assertEquals(0.toByte(), overlay.rgb[1])
         assertEquals(0.toByte(), overlay.rgb[2])
 
-        // Next tick advances rainbow step (hue shifts by +4 deg)
+        // Next tick advances rainbow step (hue shifts by RAINBOW_DEGREES_PER_TICK = +1 deg)
         coordinator.tick(DiagnosticPattern.Rainbow)
         assertEquals(2, fakeClient.sentFrames.size)
-        assertFalse(fakeClient.sentFrames[0].wirePayload.contentEquals(fakeClient.sentFrames[1].wirePayload))
+        val tick2Wire = fakeClient.sentFrames[1].wirePayload
+        assertFalse(fakeClient.sentFrames[0].wirePayload.contentEquals(tick2Wire))
+        val expectedLed0Rgb = ByteArray(3)
+        DiagnosticStreamCoordinator.writeHueRgb(
+            DiagnosticStreamCoordinator.RAINBOW_DEGREES_PER_TICK.toFloat(),
+            expectedLed0Rgb,
+            0
+        )
+        // GRB wire order: G, R, B
+        assertEquals(expectedLed0Rgb[1], tick2Wire[0])
+        assertEquals(expectedLed0Rgb[0], tick2Wire[1])
+        assertEquals(expectedLed0Rgb[2], tick2Wire[2])
     }
 
     @Test
@@ -367,6 +378,74 @@ class DiagnosticStreamCoordinatorTest {
         assertEquals(1, fakeClient.blackoutCalls)
         assertEquals(3, fakeClient.sentFrames.size)
         assertTrue(fakeClient.powerState.isEmpty())
+        scope.cancel()
+    }
+
+    @Test
+    fun startRainbow_wakesEnabledUniqueFixturesOncePerSession_andRewakesAfterStop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dev1 = makeDevice(id = "d1", ip = "192.168.1.50", enabled = true)
+        val dev1Dup = makeDevice(id = "d1-dup", ip = " 192.168.1.50 ", enabled = true)
+        val disabled = makeDevice(id = "disabled", ip = "192.168.1.51", enabled = false)
+        val blank = makeDevice(id = "blank", ip = " ", enabled = true)
+        val coordinator = DiagnosticStreamCoordinator(
+            initialConfig = WledConfig(devices = listOf(dev1, dev1Dup, disabled, blank)),
+            controllerClient = fakeClient,
+            clock = clock,
+            ioDispatcher = dispatcher
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        coordinator.startRainbow(scope)
+        runCurrent()
+
+        assertEquals(mapOf("192.168.1.50" to true), fakeClient.powerState)
+
+        // Switching pattern inside active session must not redundantly re-wake the same IP
+        fakeClient.powerState.clear()
+        coordinator.startSolidColor(scope, 255, 0, 0, "d1")
+        runCurrent()
+        assertTrue(fakeClient.powerState.isEmpty())
+
+        // Stopping clears session wake state so a fresh start wakes again
+        coordinator.stop()
+        coordinator.startRainbow(scope)
+        runCurrent()
+        assertEquals(mapOf("192.168.1.50" to true), fakeClient.powerState)
+
+        coordinator.stop()
+        scope.cancel()
+    }
+
+    @Test
+    fun startSolidColor_wakesOnlyTargetFixture_andSkipsRedundantWakeOnColorSwitch() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dev1 = makeDevice(id = "d1", ip = "192.168.1.50", enabled = true)
+        val dev2 = makeDevice(id = "d2", ip = "192.168.1.51", enabled = true)
+        val coordinator = DiagnosticStreamCoordinator(
+            initialConfig = WledConfig(devices = listOf(dev1, dev2)),
+            controllerClient = fakeClient,
+            clock = clock,
+            ioDispatcher = dispatcher
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        coordinator.startSolidColor(scope, 255, 0, 0, "d2")
+        runCurrent()
+        assertEquals(mapOf("192.168.1.51" to true), fakeClient.powerState)
+
+        // Switching solid color on same target within same session does not re-wake
+        fakeClient.powerState.clear()
+        coordinator.startSolidColor(scope, 0, 255, 0, "d2")
+        runCurrent()
+        assertTrue(fakeClient.powerState.isEmpty())
+
+        // Switching to a different target device wakes that new IP
+        coordinator.startSolidColor(scope, 0, 0, 255, "d1")
+        runCurrent()
+        assertEquals(mapOf("192.168.1.50" to true), fakeClient.powerState)
+
+        coordinator.stop()
         scope.cancel()
     }
 }
